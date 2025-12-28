@@ -1,0 +1,16 @@
+{
+  "name": "pinfox-script",
+  "version": "1.0.0",
+  "description": "Lightweight analytics widget",
+  "main": "src/analytics.js",
+  "scripts": {
+    "build": "mkdir -p public && esbuild src/analytics.js --bundle --minify --outfile=public/analytics.js",
+    "dev": "esbuild src/analytics.js --bundle --outfile=public/analytics.js --watch"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}
