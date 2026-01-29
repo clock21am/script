@@ -4,8 +4,8 @@
   "description": "Lightweight analytics widget",
   "main": "src/analytics.js",
   "scripts": {
-    "build": "mkdir -p public && esbuild src/analytics.js --bundle --minify --outfile=public/analytics.js",
-    "dev": "esbuild src/analytics.js --bundle --outfile=public/analytics.js --watch"
+    "build": "mkdir -p dist && esbuild src/analytics.js --bundle --minify --outfile=dist/analytics.js",
+    "dev": "esbuild src/analytics.js --bundle --outfile=dist/analytics.js --watch"
   },
   "keywords": [],
   "author": "",
