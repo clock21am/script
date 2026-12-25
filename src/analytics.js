@@ -1,8 +1,21 @@
 (function () {
   'use strict';
 
-  // Configuration
-  const ENDPOINT = 'https://api.pinfox.io/track';
+  // Configuration — resolve /track from the script's own origin (or data-endpoint), with HTTPS fallback
+  const initialScriptEl = document.currentScript || document.querySelector('script[data-site-id]');
+  function resolveEndpoint() {
+    if (initialScriptEl) {
+      const custom = initialScriptEl.getAttribute('data-endpoint');
+      if (custom) return custom;
+      if (initialScriptEl.src) {
+        try {
+          return new URL('/track', initialScriptEl.src).href;
+        } catch (e) {}
+      }
+    }
+    return 'https://search.sniffeasy.io/track';
+  }
+  const ENDPOINT = resolveEndpoint();
   const HEARTBEAT_INTERVAL = 30000; // 30 seconds
 
   /**
@@ -58,6 +71,7 @@
     const host = window.location.host;
     const baseDomain = getBaseDomain(host);
     const params = new URLSearchParams(window.location.search);
+    const utms = getUtmParams();
 
     let sessionSource = sessionStorage.getItem('pinfox_source');
     let originalSource = localStorage.getItem('pinfox_original_source');
@@ -95,45 +109,40 @@
       { name: 'HackerNews', patterns: [/news\.ycombinator\.com/i], clid: null }
     ];
 
-    // 1. Check for Click IDs first (Highest priority)
-    for (const p of PLATFORMS) {
-      if (p.clid && params.has(p.clid)) {
-        sessionSource = p.name;
-        break;
+    // 1. Referrer Analysis (Highest priority for "Source" field)
+    if (referrer) {
+      try {
+        const isApp = referrer.startsWith('android-app://');
+        if (isApp) {
+          sessionSource = referrer.replace('android-app://', '').split('/')[0];
+        } else {
+          const refUrl = new URL(referrer);
+          const refBase = getBaseDomain(refUrl.host);
+          if (refBase !== baseDomain) {
+            // Use exact host
+            sessionSource = refUrl.host;
+            // If it's a deep link/backlink not from a major platform, we could include path, 
+            // but for "Source" column, host is usually what's expected.
+          }
+        }
+      } catch (e) {
+        sessionSource = referrer;
       }
     }
 
-    // 2. Check for UTMs
-    const utms = getUtmParams();
-    if (!sessionSource && utms.utm_source) {
-      sessionSource = utms.utm_source;
-    }
-
-    // 3. Referrer Analysis
-    if (!sessionSource && referrer) {
+    // 2. Fallback to Click IDs and UTMs if no external referrer
+    if (!sessionSource) {
+      // Check for Click IDs
       for (const p of PLATFORMS) {
-        if (p.patterns.some(regex => regex.test(referrer))) {
+        if (p.clid && params.has(p.clid)) {
           sessionSource = p.name;
           break;
         }
       }
 
-      if (!sessionSource) {
-        try {
-          const isApp = referrer.startsWith('android-app://');
-          if (isApp) {
-            sessionSource = referrer.replace('android-app://', '').split('/')[0];
-          } else {
-            const refUrl = new URL(referrer);
-            const refBase = getBaseDomain(refUrl.host);
-            if (refBase !== baseDomain) {
-              // For regular websites, keep host + path (clean) to see specific backlinks
-              sessionSource = refUrl.host + (refUrl.pathname === '/' || refUrl.pathname === '' ? '' : refUrl.pathname);
-            }
-          }
-        } catch (e) {
-          sessionSource = referrer;
-        }
+      // Check for UTMs
+      if (!sessionSource && utms.utm_source) {
+        sessionSource = utms.utm_source;
       }
     }
 
@@ -152,11 +161,13 @@
    */
   function isBot() {
     const ua = navigator.userAgent.toLowerCase();
-    const botPatterns = ['bot', 'spider', 'crawler', 'lighthouse', 'inspect', 'headless', 'googlebot', 'bingbot', 'yandexbot', 'slurp', 'facebookexternalhit', 'ahrefs', 'semrush', 'dotbot', 'mj12bot'];
+    // Only match clear bot signals — avoid broad terms that hit real users
+    const botPatterns = ['bot', 'spider', 'crawler', 'lighthouse', 'headless', 'googlebot', 'bingbot', 'yandexbot', 'slurp', 'facebookexternalhit', 'ahrefs', 'semrush', 'dotbot', 'mj12bot', 'phantomjs', 'puppeteer', 'selenium'];
     if (botPatterns.some(p => ua.indexOf(p) !== -1)) return true;
     if (navigator.webdriver) return true;
     if (!navigator.languages || navigator.languages.length === 0) return true;
-    if (window.chrome && !window.chrome.runtime) return true;
+    // NOTE: do NOT check window.chrome.runtime — it is undefined in normal web pages
+    // (only defined in Chrome Extensions), so this check would flag ALL Chrome users as bots.
     return false;
   }
 
@@ -186,8 +197,75 @@
   }
 
   function getSiteId() {
-    const script = document.currentScript || document.querySelector('script[data-site-id]');
+    const script = initialScriptEl || document.currentScript || document.querySelector('script[data-site-id]');
     return script ? script.getAttribute('data-site-id') : null;
+  }
+
+  function getRecordPaths() {
+    const script = initialScriptEl || document.currentScript || document.querySelector('script[data-site-id]');
+    const paths = script ? script.getAttribute('data-record-paths') : null;
+    return paths ? paths.split(',').map(p => p.trim()) : [];
+  }
+
+  let rrwebEvents = [];
+  let isRecording = false;
+  const activeTimers = {};
+
+  async function flushRecording() {
+    if (rrwebEvents.length === 0) return;
+    const eventsToFlush = [...rrwebEvents];
+    rrwebEvents = [];
+    console.log('[Pinfox] Flushing recording events:', eventsToFlush.length);
+    await track('replay_chunk', { events: eventsToFlush });
+  }
+
+  async function initRecording() {
+    const recordPaths = getRecordPaths();
+    if (recordPaths.length === 0) return;
+
+    const currentPath = window.location.pathname;
+    const currentHref = window.location.href;
+
+    const shouldRecord = recordPaths.some(p => {
+      if (p === '*') return true;
+      // If the pattern starts with http/https, match against full URL
+      const target = p.startsWith('http') ? currentHref : currentPath;
+
+      if (p.endsWith('*')) {
+        return target.startsWith(p.slice(0, -1));
+      }
+      return target === p;
+    });
+
+    if (!shouldRecord || isRecording) return;
+
+    // Load rrweb-record from CDN
+    if (!window.rrweb) {
+      await new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://cdn.jsdelivr.net/npm/rrweb@latest/dist/record/rrweb-record.min.js';
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.appendChild(script);
+      });
+    }
+
+    if (window.rrweb) {
+      isRecording = true;
+      console.log('[Pinfox] Recording started');
+      window.rrweb.record({
+        emit(event) {
+          rrwebEvents.push(event);
+          if (rrwebEvents.length > 50) {
+            flushRecording();
+          }
+        },
+      });
+
+      // Flush every 10 seconds anyway
+      setInterval(flushRecording, 10000);
+      window.addEventListener('beforeunload', flushRecording);
+    }
   }
 
   /**
@@ -217,7 +295,8 @@
         metadata: metadata
       };
 
-      if (typeof navigator.sendBeacon === 'function' && (event === 'heartbeat' || event === 'pagehide')) {
+      // Use sendBeacon for more reliable delivery on page hide or chunks
+      if (typeof navigator.sendBeacon === 'function' && (event === 'heartbeat' || event === 'pagehide' || event === 'replay_chunk')) {
         navigator.sendBeacon(ENDPOINT, JSON.stringify(payload));
         return;
       }
@@ -228,6 +307,24 @@
         body: JSON.stringify(payload),
       });
     } catch (e) { }
+  }
+
+  function startTimer(name, metadata = {}) {
+    if (!name) return;
+    activeTimers[name] = {
+      startedAt: Date.now(),
+      metadata: metadata
+    };
+  }
+
+  function endTimer(name, metadata = {}, eventName) {
+    const timer = activeTimers[name];
+    if (!timer) return;
+    delete activeTimers[name];
+    const durationSeconds = Math.max(0, (Date.now() - timer.startedAt) / 1000);
+    track(eventName || name, Object.assign({}, timer.metadata, metadata, {
+      duration_seconds: durationSeconds
+    }));
   }
 
   function handleGlobalClick(e) {
@@ -245,6 +342,12 @@
   // Init
   track('pageview');
   setupHumanDetection();
+  initRecording();
+
+  window.pinfox = window.pinfox || {};
+  window.pinfox.track = track;
+  window.pinfox.startTimer = startTimer;
+  window.pinfox.endTimer = endTimer;
 
   setInterval(() => {
     if (document.visibilityState === 'visible') track('heartbeat');
@@ -258,6 +361,7 @@
       lastUrl = window.location.href;
       track('pageview');
       setupHumanDetection();
+      initRecording(); // Re-init on SPA navigation
     }
   }).observe(document, { subtree: true, childList: true });
 
